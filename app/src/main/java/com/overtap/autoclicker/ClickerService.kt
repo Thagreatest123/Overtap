@@ -2,9 +2,11 @@ package com.overtap.autoclicker
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -75,7 +77,18 @@ class ClickerService : AccessibilityService() {
 
     private val tick = Runnable { doClick() }
 
-    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> updateUi() }
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key != "hb" && key != "run") updateUi()
+    }
+
+    /** While clicking, stamp the time so we can tell "restarted by the system" from "user turned it off". */
+    private val heartbeat = object : Runnable {
+        override fun run() {
+            prefs.sp.edit().putLong("hb", System.currentTimeMillis()).apply()
+            if (running) handler.postDelayed(this, 3000)
+        }
+    }
+    private var cancelled = 0
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -93,39 +106,71 @@ class ClickerService : AccessibilityService() {
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         prefs = Prefs(this)
+        Diag.installCrashHandler(this)
+        Diag.log(this, "service connected, pid ${android.os.Process.myPid()}")
         prefs.sp.registerOnSharedPreferenceChangeListener(prefListener)
         val f = IntentFilter().apply { addAction(ACTION_SHOW); addAction(ACTION_QUIT) }
         ContextCompat.registerReceiver(this, receiver, f, ContextCompat.RECEIVER_NOT_EXPORTED)
         postNotification()
         showOverlay()
+
+        // If the system restarted us while clicking, carry on automatically.
+        val wasRunning = prefs.sp.getBoolean("run", false)
+        val age = System.currentTimeMillis() - prefs.sp.getLong("hb", 0L)
+        if (wasRunning && age < 30_000) {
+            Diag.log(this, "restarted while clicking ($age ms ago) - auto-resuming")
+            handler.postDelayed({ startClicking() }, 2000)
+        } else {
+            prefs.sp.edit().putBoolean("run", false).apply()
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
-    override fun onInterrupt() {}
+    override fun onInterrupt() { Diag.log(this, "onInterrupt") }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        Diag.log(this, "onUnbind")
+        return super.onUnbind(intent)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        Diag.log(this, "onTrimMemory level=$level")
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        Diag.log(this, "onLowMemory")
+    }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        Diag.log(this, "config changed, orientation=${newConfig.orientation}")
         // Screen rotated: pull everything back on screen once the new size is known.
         handler.postDelayed({ clampAll() }, 400)
     }
 
     override fun onDestroy() {
+        Diag.log(this, "onDestroy")
         cleanup()
         super.onDestroy()
     }
 
     private fun cleanup() {
         if (!::wm.isInitialized) return
-        stopClicking()
+        stopClicking(false)
         hideOverlay()
         try { prefs.sp.unregisterOnSharedPreferenceChangeListener(prefListener) } catch (_: Exception) {}
         try { unregisterReceiver(receiver) } catch (_: Exception) {}
+        try { stopForeground(Service.STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
         getSystemService(NotificationManager::class.java).cancel(NOTIF_ID)
         if (instance === this) instance = null
     }
 
     /** Fully shut down; the user has to switch the service on again in Accessibility settings. */
     fun quit() {
+        Diag.log(this, "quit by user")
+        prefs.sp.edit().putBoolean("run", false).apply()
         cleanup()
         disableSelf()
     }
@@ -142,7 +187,7 @@ class ClickerService : AccessibilityService() {
             this, code, Intent(a).setPackage(packageName),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val n = NotificationCompat.Builder(this, CHANNEL_ID)
+        val n: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher)
             .setContentTitle("OverTap is running")
             .setContentText("Use Show controls if the panel is hidden")
@@ -151,7 +196,14 @@ class ClickerService : AccessibilityService() {
             .addAction(0, "Show controls", action(ACTION_SHOW, 1))
             .addAction(0, "Quit", action(ACTION_QUIT, 2))
             .build()
-        try { nm.notify(NOTIF_ID, n) } catch (_: Exception) {}
+        // Running as a foreground service makes Android much less willing to kill us when a heavy game needs memory.
+        try {
+            startForeground(NOTIF_ID, n)
+            Diag.log(this, "foreground mode on")
+        } catch (e: Exception) {
+            Diag.log(this, "foreground failed: ${e.javaClass.simpleName}")
+            try { nm.notify(NOTIF_ID, n) } catch (_: Exception) {}
+        }
     }
 
     // ---------------------------------------------------------------- overlay
@@ -342,7 +394,7 @@ class ClickerService : AccessibilityService() {
         add.setOnClickListener { addTarget() }
         del.setOnClickListener { removeTarget() }
         gear.setOnClickListener { openApp() }
-        close.setOnClickListener { hideOverlay() } // clicking stops; bring it back from the notification
+        close.setOnClickListener { stopClicking(); hideOverlay() } // clicking stops; bring it back from the notification
         row2.addView(add); row2.addView(del); row2.addView(gear); row2.addView(close)
         root.addView(row2)
 
@@ -392,6 +444,9 @@ class ClickerService : AccessibilityService() {
     private fun startClicking() {
         if (running || targetViews.isEmpty()) return
         running = true
+        prefs.sp.edit().putBoolean("run", true).apply()
+        handler.post(heartbeat)
+        Diag.log(this, "clicking started")
         clicks = 0
         nextTarget = 0
         setTargetsTouchable(false)
@@ -399,9 +454,14 @@ class ClickerService : AccessibilityService() {
         handler.postDelayed(tick, 150) // tiny delay so the overlay change settles first
     }
 
-    private fun stopClicking() {
+    private fun stopClicking(byUser: Boolean = true) {
         if (!running) return
         running = false
+        if (byUser) {
+            prefs.sp.edit().putBoolean("run", false).apply()
+            Diag.log(this, "clicking stopped")
+        }
+        handler.removeCallbacks(heartbeat)
         handler.removeCallbacks(tick)
         if (overlayVisible) setTargetsTouchable(true)
         updateUi()
@@ -432,6 +492,7 @@ class ClickerService : AccessibilityService() {
 
     private fun afterClick(started: Long, success: Boolean) {
         if (!running) return
+        if (!success) { cancelled++; if (cancelled == 1 || cancelled == 20) Diag.log(this, "gesture cancelled x$cancelled") }
         if (success) {
             clicks++
             nextTarget++
