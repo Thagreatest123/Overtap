@@ -2,6 +2,8 @@ package com.overtap.autoclicker
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Typeface
 import android.net.Uri
@@ -30,6 +32,7 @@ class MainActivity : Activity() {
     private lateinit var tJitEdit: EditText
     private lateinit var pJitEdit: EditText
     private lateinit var maxEdit: EditText
+    private lateinit var diagText: TextView
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -51,6 +54,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
+        Diag.installCrashHandler(this)
         title = "OverTap Auto Clicker"
 
         val col = LinearLayout(this).apply {
@@ -103,6 +107,17 @@ class MainActivity : Activity() {
         maxEdit = numberEdit(prefs.maxClicks.toString()); col.addView(maxEdit)
         col.addView(button("Save settings") { save() })
 
+        col.addView(label("Diagnostics", 18f, true))
+        diagText = TextView(this).apply { textSize = 11f; typeface = Typeface.MONOSPACE; setTextIsSelectable(true) }
+        col.addView(diagText)
+        col.addView(button("Refresh") { refreshDiag() })
+        col.addView(button("Copy diagnostics (to paste to Claude)") {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("OverTap diagnostics", diagText.text))
+            toast("Copied")
+        })
+        col.addView(button("Clear log") { Diag.clear(this); refreshDiag() })
+
         col.addView(label(
             "Tips: drag the grip on the panel to move it, drag a red cursor to where you want to tap. " +
             "+ Tap adds more cursors; they are tapped in order, one per interval. Hold + or − on the panel to change " +
@@ -115,7 +130,12 @@ class MainActivity : Activity() {
         })
     }
 
-    override fun onResume() { super.onResume(); refresh() }
+    override fun onResume() { super.onResume(); refresh(); refreshDiag() }
+
+    private fun refreshDiag() {
+        diagText.text = "How the process last ended:\n" + Diag.exitReasons(this) +
+            "\n\nEvent log (newest last):\n" + Diag.read(this).takeLast(3500)
+    }
 
     private fun refresh() {
         val on = ClickerService.instance != null
