@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">OverTap Auto Clicker</string>
+    <string name="accessibility_description">Lets OverTap perform screen taps at the spots you choose with the floating cursors. It does not read your screen content.</string>
+</resources>
